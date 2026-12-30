@@ -1,0 +1,620 @@
+# =============================================================================
+# Projeto PAM50 — configuração dos notebooks
+# Protocolo científico = uma só fonte. Hardware = só knobs de runtime.
+# Não misturar checkpoints / tabelas entre máquinas sem ressalva no escrito.
+# =============================================================================
+#
+# Uso no notebook:
+#   profile: auto | i7_13650hx_rtx4050 | r9_9900x_gtx1080 | i7_3820_rtx5060
+#   auto casa CPU/GPU por substring em profiles.*.match
+#
+# O que NÃO muda entre PCs (comparabilidade do escrito):
+#   seed, classes PAM50, split por paciente, QC ≥80%, épocas, lr,
+#   Phikon/UNI probe congelado, fundos oficiais só no teste (etapa 08).
+# O voto do paciente e o limiar tumoral passaram a ser configuráveis
+# (aggregate.* e tumor.threshold_override). O augment de treino pode
+# corromper o fundo com probabilidade augment.background_p; val/teste oficiais
+# continuam limpos.
+# O que PODE mudar:
+#   micro-batch, accumulate_grad, num_workers, AMP/TF32, pin_memory.
+# Batch efetivo = micro_batch * accumulate_grad  → alinhado nas máquinas.
+#
+# Marcador [fixo]
+#   Chaves marcadas com "[fixo]" documentam o contrato, mas o código só
+#   implementa o valor que está escrito aqui. A etapa 00 valida cada uma delas
+#   (lib/common.py → FIXED_CONFIG / assert_supported_config) e ABORTA se o
+#   valor mudar. Antes disso, mudá-las não tinha efeito nenhum e ninguém
+#   percebia. Para alterar de verdade: implemente a variante no código e
+#   remova a chave de FIXED_CONFIG.
+# =============================================================================
+
+project_name: pam50_notebooks
+pipeline_id: pam50
+seed: 42
+num_classes: 5
+class_names: [BRCA.Basal, BRCA.Her2, BRCA.LumA, BRCA.LumB, BRCA.Normal]
+metric_queen: f1_macro_patient
+
+# auto lê hostname/CPU/GPU e escolhe o bloco em profiles.*
+hardware_profile: auto
+
+# Amostragem da máquina durante o treino (etapas 04 / 05 / 051).
+# GPU = nvidia-smi; CPU/RAM = psutil; TDP vem do perfil (datasheet).
+# Temperatura/potência de encapsulamento da CPU no Windows só aparecem se o
+# LibreHardwareMonitor estiver a correr (WMI). Sem isso os campos ficam N/A.
+hardware_monitor:
+  enabled: true
+  interval_sec: 5
+
+paths:
+  results_dir: results
+  tiles_manifest: results/manifests/tiles_manifest.csv
+  qc_manifest: results/manifests/tiles_manifest_qc.csv
+  hardware_profile_json: results/hardware_profile.json
+  cascata_ckpt: results/cascata/checkpoints/resnet18_tumor.pt
+  cascata_threshold: results/cascata/checkpoints/threshold.json
+  bcss_tiles: results/cascata/ext_bcss_tiles
+  # Cache HuggingFace (BCSS + Phikon) e Torch (ImageNet) neste disco, não no SSD C:
+  hf_cache: results/hf_cache
+  torch_cache: results/torch_cache
+  tmp_dir: results/tmp
+  dataset_mode: tcga_deepmed
+  clini_sep: ";"
+  data_root: "D:/LipeCoisas/UTFPR - Engenharia Eletrônica/TCC/TCGA BRCA A2 E2"
+  tiles_subdir: TCGA-BRCA-A2-DEEPMED-TILES
+  blocks_subdir: BLOCKS_NORM_MACENKO
+  thumbs_subdir: thumbs
+  cohorts:
+    - site: A2
+      barcode_prefix: "TCGA-A2-"
+      clini: "TCGA-BRCA-A2-CLINI.csv"
+      slide: "TCGA-BRCA-A2_SLIDE.csv"
+      tiles_subdir: TCGA-BRCA-A2-DEEPMED-TILES
+      thumbs_subdir: thumbs
+      tiles_roots:
+        - "D:/LipeCoisas/UTFPR - Engenharia Eletrônica/TCC/TCGA BRCA A2 E2/TCGA-BRCA-A2-DEEPMED-TILES/BLOCKS_NORM_MACENKO"
+        - "D:/LipeCoisas/UTFPR - Engenharia Eletrônica/TCC/TCC 1/BaseDeDadosCancerDeMama/DataSetCancerDeMamaTCGA/TCGA-BRCA-A2-DEEPMED-TILES/BLOCKS_NORM_MACENKO"
+    - site: E2
+      barcode_prefix: "TCGA-E2-"
+      clini: "TCGA-BRCA-E2-CLINI.csv"
+      slide: "TCGA-BRCA-E2_SLIDE.csv"
+      tiles_subdir: TCGA-BRCA-E2-DEEPMED-TILES
+      thumbs_subdir: thumbs
+      tiles_roots:
+        - "D:/LipeCoisas/UTFPR - Engenharia Eletrônica/TCC/TCGA BRCA A2 E2/TCGA-BRCA-E2-DEEPMED-TILES/BLOCKS_NORM_MACENKO"
+
+data:
+  image_size: 224
+  use_rrc: false          # [fixo] tile DeepMED já é recorte; não há RandomResizedCrop
+  amp: true               # todas as GPUs; o dtype AMP é por perfil
+
+qc:
+  # keep se tecido = 1 − (% pixels com luma ≥ white_brightness_threshold) ≥ min_tissue_ratio
+  min_tissue_ratio: 0.80
+  max_white_ratio: 0.20          # equivalente a tecido ≥ 80% neste critério (1 − branco)
+  white_brightness_threshold: 230  # luma 0–255; vidro/fundo típico
+  min_side: 128
+  jpeg_draft: true
+  n_samples: 4                   # exemplos keep/drop no notebook
+  allow_partial: false           # [fixo] download parcial não é suportado
+  require_all_sites: true        # aborta se faltarem tiles de A2 ou E2
+
+augment:
+  hflip: true
+  vflip: true
+  rot90: true
+  color_jitter: true
+  color_jitter_params: {brightness: 0.15, contrast: 0.15, saturation: 0.10, hue: 0.02}
+  # Corrupção estocástica do fundo SÓ no treino (gaussian ou blur).
+  # background.train/val/test_official continuam none: a etapa 08 não muda.
+  background_p: 0.20
+  background_modes: [gaussian, blur]
+
+tumor:
+  enabled: true
+  source: bcss_resnet18
+  keep_if: "p_tumor >= threshold"   # documentação do critério (limiar de Youden)
+  # null = Youden gravado em threshold.json. Um float em (0, 1), p.ex. 0.55
+  # ou 0.65, reaproveita p_tumor_cache.csv e só reconstrói o manifesto.
+  threshold_override: null
+  # Sem checkpoint neste repo: a etapa 03 baixa o BCSS, treina ResNet-18 e
+  # grava o Youden em results/cascata/. Pacientes A2 e E2 saem do treino
+  # (são a coorte que o filtro depois scoreia).
+  train_if_missing: true
+  exclude_prefixes: ["TCGA-A2-", "TCGA-E2-"]
+  epochs: 40
+  early_stop_patience: 4
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  backbone_lr_scale: 0.1
+  tile: 224
+  stride: 112
+  tumor_min_purity: 0.70
+  tumor_max_frac_for_neg: 0.15
+  valid_min_frac: 0.80
+  jpeg_quality: 95
+  hf_id: MedOtter/BCSS
+  hf_fallbacks: [Angelou0516/BCSS]
+  ext_root: null                    # pasta local com tumor/ e nao_tumor/ (pula HF)
+  force_extract: false
+  max_rois: null                    # smoke: inteiro; produção: null
+  max_tiles_per_class: null
+  # Jupyter/Windows: workers>0 spawna processos e escreve em TEMP no C:.
+  train_num_workers: 0
+  score_num_workers: 0
+  # Paciente sem nenhum tile acima do limiar ficaria com saco vazio e sairia do
+  # estudo. Em vez disso, restauram-se TODOS os tiles QC desse paciente, e a
+  # coluna `restored_qc` do manifesto marca quais linhas vieram por essa via.
+  empty_bag: restore_qc_all         # [fixo]
+  keep_empty_normal: true           # [fixo] alias: o restore vale para qualquer classe
+
+cnn:
+  model_order: [resnet50, efficientnet_b3, densenet161, vgg19]
+  tiles: tumor_f5
+  train_mode: fixed_epochs
+  epochs: 40
+  # Decisão de 6/set (item 3): o checkpoint passou a ser escolhido pelo F1-macro
+  # de PACIENTE na validação, que é a métrica-rainha do trabalho. Com o hold-out
+  # antigo isso era inviável (val de 13 pacientes, 1 Her2 e 1 Normal, e três das
+  # quatro CNNs gravavam o "melhor" checkpoint na época 1). A validação cruzada
+  # levou a val de cada fold a ~23 pacientes com as 5 classes representadas,
+  # que é o que torna esta métrica utilizável.
+  checkpoint_metric: val_f1_patient
+  checkpoint_mode: max          # [fixo] o melhor checkpoint é o de métrica máxima
+  optimizer: adamw
+  lr: 5.0e-5
+  backbone_lr_scale: 0.1
+  weight_decay: 0.03
+  dropout: 0.4
+  head_hidden: 512
+  scheduler: cosine               # [fixo] warmup linear + CosineAnnealingLR
+  scheduler_t0: 10              # legado do WarmRestarts; o cosseno novo não usa
+  warmup_epochs: 2
+  loss: logit_adjust            # ce | logit_adjust | focal
+  logit_adjust_tau: 1.0         # prior de PACIENTE do fold de treino
+  focal_gamma: 2.0
+  use_class_weights: false      # ignorado se loss não for ce (evita correção dupla)
+  class_weight_power: 1.0
+  use_weighted_sampler: true    # peso 1/(N_pacientes_classe * N_tiles_paciente)
+  soup_k: 3
+  checkpoint_smooth_window: 3
+  checkpoint_min_epoch: 3       # épocas anteriores não entram na média móvel
+  freeze_backbone: false        # [fixo] congelamento parcial não implementado
+  freeze_backbone_epochs: 0     # [fixo] idem
+  resume: true
+  save_last_every: 1
+  pretrained: true
+  early_stopping:
+    enabled: false
+    patience: 6
+    min_delta: 1.0e-4
+
+phikon:
+  hf_id: owkin/phikon
+  # A normalização usada é a do ImageNet, aplicada manualmente em lib/datasets.py.
+  # Coincide com a do processor oficial do owkin/phikon; a chave fica como
+  # referência da proveniência, o AutoImageProcessor não é instanciado.
+  processor: owkin/phikon
+  token_env: HF_TOKEN
+  freeze: true            # [fixo] contrato: probe congelado, não fine-tune
+  token: cls              # encode_cls continua a devolver só o CLS (MIL e caches antigos)
+  pool: cls_mean          # cabeça do probe: cat(CLS, mean(patch tokens))
+  dropout: 0.4
+  linear_probe: true      # descritivo: cabeça linear sobre o vetor concatenado
+  # Cache de embeddings (opt-in, default false).
+  # true  = extrai o CLS UMA vez, SEM augment, e treina só a cabeça linear
+  #         (~10× mais rápido, é o probe linear clássico da literatura).
+  # false = re-encoda os tiles a cada época, COM augment (protocolo atual).
+  # Os dois não são numericamente equivalentes. Se ligar, registe no escrito.
+  cache_embeddings: false
+  tiles: tumor_f5
+  train_mode: fixed_epochs
+  epochs: 40
+  optimizer: adamw
+  lr: 1.0e-3
+  weight_decay: 0.01      # só na linear; LayerNorm fica com weight decay 0
+  loss: logit_adjust
+  logit_adjust_tau: 1.0
+  focal_gamma: 2.0
+  use_class_weights: false
+  use_weighted_sampler: true
+  scheduler: cosine
+  warmup_epochs: 2
+  soup_k: 3
+  checkpoint_smooth_window: 3
+  checkpoint_min_epoch: 3
+  resume: true
+  save_last_every: 1
+  checkpoint_metric: val_f1_patient   # item 3: mesma métrica das CNNs, para comparabilidade
+  checkpoint_mode: max    # [fixo] o melhor checkpoint é o de métrica máxima (suavizada)
+  early_stopping:
+    enabled: false
+    patience: 6
+    min_delta: 1.0e-4
+
+# Etapa 051 — mesmo protocolo do Phikon (probe congelado, 5 folds, val_f1_patient).
+# UNI v1 (Chen et al., Nature Medicine 2024): ViT-L/16, ~307 M, 100 M patches H&E.
+# Repositório gated: https://huggingface.co/MahmoodLab/UNI — aceite os termos e
+# defina HF_TOKEN. Normalização = ImageNet (igual ao Phikon neste projeto).
+uni:
+  hf_id: MahmoodLab/UNI
+  token_env: HF_TOKEN
+  token: cls
+  pool: cls_mean
+  dropout: 0.4
+  freeze: true            # [fixo] contrato: probe congelado, não fine-tune
+  linear_probe: true
+  cache_embeddings: false
+  tiles: tumor_f5
+  train_mode: fixed_epochs
+  epochs: 40
+  optimizer: adamw
+  lr: 1.0e-3
+  weight_decay: 0.01
+  loss: logit_adjust
+  logit_adjust_tau: 1.0
+  focal_gamma: 2.0
+  use_class_weights: false
+  use_weighted_sampler: true
+  scheduler: cosine
+  warmup_epochs: 2
+  soup_k: 3
+  checkpoint_smooth_window: 3
+  checkpoint_min_epoch: 3
+  resume: true
+  save_last_every: 1
+  checkpoint_metric: val_f1_patient
+  checkpoint_mode: max    # [fixo]
+  early_stopping:
+    enabled: false
+    patience: 6
+    min_delta: 1.0e-4
+
+aggregate:
+  # topk_ptumor = 30% dos tiles de menor entropia, depois média ponderada por p_tumor.
+  # soft_vote continua disponível e a etapa 06 grava essa linha ao lado.
+  method: topk_ptumor
+  top_k_percent: 0.30
+  weight_by_p_tumor: true
+  also_log_majority: true # voto majoritário sai ao lado, só para paridade
+  also_log_soft_vote: true
+  temperature: 1.0        # usado quando prior_calibration é none
+  # fold_val = grelha escolhida nos pacientes de validação do mesmo fold.
+  # oof_nested = grelha nos outros folds de teste (script rápido, sem preds de val).
+  prior_calibration: fold_val
+  fusion_models: [phikon, uni, efficientnet_b3]
+
+eval:
+  # A etapa 06 confirma que os CSVs de predição só contêm tiles do split de
+  # teste deste universo, e aborta se vierem de outro manifesto.
+  universe: tumor_f5
+  bootstrap_n: 1000
+  bootstrap_level: patient  # [fixo] o bootstrap reamostra pacientes, não tiles
+
+splits:
+  unit: patient_id        # [fixo] nunca splitar por tile
+  # PROTOCOLO OFICIAL (decisão de 6/set, item 5 da auditoria).
+  # cross_validation = 5-fold sobre os 192 pacientes; cada paciente é teste em
+  #   exatamente um fold e as predições de teste dos folds são concatenadas
+  #   numa estimativa out-of-fold. É o número que vai à tabela oficial.
+  # holdout          = protocolo antigo 70/15/15, mantido só para reproduzir a
+  #   comparação com a pipeline A2E2. Reserva 3 dos 13 Her2 para teste, o que
+  #   torna o F1 dessa classe ruído.
+  # O hold-out continua sendo GERADO pela etapa 02 nos dois casos; esta chave
+  # decide qual dos dois as etapas 04–08 consomem.
+  protocol: cross_validation
+  stratify_by: pam50_site
+  holdout_from: qc_manifest
+  train_frac: 0.70
+  val_frac: 0.15
+  n_folds: 5
+  stratified_group: patient_id
+  # A val de cada fold é estratificada por `stratify_by` e a etapa 02 ABORTA se
+  # alguma classe presente no treino do fold ficar de fora da val (pedido do
+  # orientador). Antes, uma exceção engolida deixava o fold sem val nenhuma.
+  fold_val: stratified_shuffle
+  val_frac_of_train: 0.15
+
+background:
+  # Treinar com fundo sintético criaria atalho de ruído e invalidaria a
+  # comparação; por isso os três splits oficiais são [fixo] none.
+  train: none               # [fixo]
+  val: none                 # [fixo]
+  test_official: none       # [fixo]
+  test_modes: [none, gaussian, blur, black]
+  apply: on_the_fly         # [fixo] não materializa tiles_bg em disco
+  noise_mean: 128.0
+  noise_std: 40.0
+  blur_radius: 12.0
+  blur_bg_opacity: 1.0
+  # McNemar pareado no paciente. Com ~39 pacientes o nº de discordantes fica
+  # abaixo de 25, então o p oficial é o binomial exato, com ajuste de Holm
+  # sobre a família de testes (modelos × fundos).
+  mcnemar_level: patient    # [fixo]
+  include_black: false      # [fixo] esta chave não liga o modo; o preto entra por test_modes
+  # No protocolo de validação cruzada os fundos correm por fold, com o best.pt
+  # de cada fold sobre o teste daquele fold, e as predições dos 5 folds são
+  # concatenadas antes do voto mole. Carregar um só checkpoint e rodá-lo na
+  # coorte inteira daria um número inflado (4/5 dos pacientes estariam no
+  # treino). A etapa 00 aborta se isto for false com protocol=cross_validation.
+  on_folds: true
+
+family_venn:
+  family_rule: any          # [fixo] família ImageNet = "qualquer uma das 4 CNNs acertou"
+  focus_key: phikon
+  family_name: imagenet
+  slide_cam: false          # [fixo] contrato: sem Grad-CAM na WSI inteira
+  roi_style: border         # [fixo] overlay na thumb é retângulo de borda
+  mark: [phikon_only, imagenet_only]
+  use_dataset_thumb: true
+  max_overlay_slides: 12
+  certainty_min_correct: 3
+  # Um tile por classe PAM50 (y_true), só na região `both`: ao menos uma CNN
+  # e o Phikon acertaram. Lista vazia em cam_certainty_groups desliga o
+  # complemento por grupo de certeza. As 16 regiões do Venn 2^4 continuam
+  # como tabela de contagens em REGION_COUNTS_16.csv.
+  cam_family_regions: [both]
+  cam_certainty_groups: []
+  cam_per_class: 1
+  extract_features: true
+
+mil:
+  appendix: true
+  # Item 6A (decisão de 6/set): o experimento A vs B roda aqui, no MIL.
+  # A = f5 (pós-filtro tumoral), B = qc (sem filtro). Testa a hipótese de que
+  # Normal-like e parte da Her2 vivem em tecido que o limiar de Youden 0,47
+  # descarta como não-tumor. Barato porque o encoder Phikon roda uma vez por
+  # universo e o cache fica em results/mil/cache/{f5,qc}/.
+  # ATENÇÃO: o universo qc tem ~337 mil tiles contra ~33 mil do f5 — a primeira
+  # codificação de B é ~10× mais longa. Deixe [f5] se quiser só a linha A.
+  universes: [f5, qc]
+  universe: f5            # legado: usado se `universes` estiver vazio
+  encoder: phikon         # phikon | uni | phikon_uni (opt-in; não invalida o cache 768d)
+  token: cls
+  embed_dim: 768
+  freeze_encoder: true
+  attention: gated
+  hidden_dim: 256
+  dropout: 0.25
+  embed_dropout: 0.5      # dropout na entrada da projeção V/U
+  max_tiles_per_patient: 512          # val e teste
+  max_tiles_per_patient_train: 192    # bag dropout só no treino
+  batch_size_patients: 1
+  epochs: 40
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+  loss: ce
+  # Item 16 (decisão de 6/set): o default mantém a dupla correção, mas agora a
+  # ablação mede o efeito de cada parte em vez de deixá-lo implícito. Com 13
+  # Her2 em 192 pacientes, peso de classe × oversampling chega a ~14× de
+  # empurrão nas classes raras, e isso precisa aparecer numa tabela.
+  use_class_weights: true
+  oversample_patients: true
+  imbalance_ablation: true
+  ablation_protocol: oof   # oof (oficial) ou holdout (mais barato)
+  # Reamostrar quais `max_tiles_per_patient` entram na bag a cada época.
+  # Um paciente com 4 000 tiles cabe em 512: congelar a amostra descartaria
+  # 87% do material dele durante todo o treino. A semente muda com a época,
+  # então continua determinístico.
+  resample_tiles_per_epoch: true
+  l2norm: true
+  checkpoint_metric: val_f1_patient
+  early_stopping:
+    enabled: true
+    patience: 10
+    min_delta: 1.0e-4
+  n_folds: 5
+  holdout_first: true
+
+# -----------------------------------------------------------------------------
+# Perfis de máquina
+# -----------------------------------------------------------------------------
+# Batch efetivo alvo (224 + AMP), alinhado ao contrato da Pipeline final:
+#   ResNet50 16 | Eff-B3 14 | DenseNet161 10 | VGG19 8 | Phikon 8
+# Na 4050 (6 GB) o micro-batch cai e accumulate_grad recupera o efetivo.
+# -----------------------------------------------------------------------------
+profiles:
+
+  # Notebook / laptop: Intel Core i7-13650HX (6P+8E / 20T) + RTX 4050 6 GB Ada
+  # Tensor Cores + TF32. VRAM menor que a 1080 → micro-batch menor.
+  # Workers de treino baixos: Windows spawn + P/E-cores + termal de laptop.
+  i7_13650hx_rtx4050:
+    match:
+      cpu_contains: ["13650HX", "13650hx"]
+      gpu_contains: ["4050"]
+    machine:
+      label: "i7-13650HX + RTX 4050"
+      cpu: "Intel Core i7-13650HX"
+      cpu_cores_threads: "14c (6P+8E) / 20T"
+      cpu_tdp_w: 55                 # Processor Base Power
+      cpu_power_limit_w: 157        # Maximum Turbo Power
+      cpu_base_mhz: 2600
+      cpu_boost_mhz: 4900
+      gpu: "NVIDIA GeForce RTX 4050"
+      vram_gb: 6
+      arch: ada
+      sm: "8.9"
+      tensor_cores: true
+    torch:
+      recommend_cuda_tag: cu124          # Ada; driver ≥ 550
+      amp: true
+      amp_dtype: float16
+      tf32: true
+      matmul_precision: high             # TF32 nos Tensor Cores
+      cudnn_benchmark: true
+      cudnn_allow_tf32: true
+      deterministic: false
+      channels_last: true
+      compile: false                     # Windows: deixar desligado
+      empty_cache_between_models: true
+    dataloader:
+      num_workers: 2
+      pin_memory: true
+      persistent_workers: true
+      prefetch_factor: 2
+      lock_ram_workers: true
+      ram_reserve_gb: 6                  # laptop costuma ter 16 GB
+    qc:
+      max_workers: 8                     # não saturar E-cores / GPU compartilhada
+      chunksize: 64
+      omp_num_threads: 1
+    tumor:
+      score_batch_size: 16
+      train_batch_size: 32
+    cnn:
+      batch_size_by_model:
+        resnet50: 8
+        efficientnet_b3: 7
+        densenet161: 5
+        vgg19: 4
+      accumulate_grad_by_model:
+        resnet50: 2                      # efetivo 16
+        efficientnet_b3: 2               # efetivo 14
+        densenet161: 2                   # efetivo 10
+        vgg19: 2                         # efetivo 8
+    phikon:
+      batch_size: 4
+      accumulate_grad: 2                 # efetivo 8
+    uni:
+      batch_size: 1
+      accumulate_grad: 8                 # efetivo 8; ViT-L na 4050 (6 GB)
+    mil:
+      tile_batch_size: 4
+
+  # Desktop medido (DESKTOP-0UU092C): R9 9900X 12c/24t + GTX 1080 8 GB + 16 GB RAM
+  # Pascal: AMP FP16 sim, Tensor Cores / TF32 não.
+  # Batches = hardware_profile.json da Pipeline (28/07–08/2026).
+  # Treino: 4 workers (benchmark 5, teto de RAM ~15.6 GB). QC: 20 (já medido).
+  r9_9900x_gtx1080:
+    match:
+      cpu_contains: ["9900X", "9900x"]
+      gpu_contains: ["1080"]
+    machine:
+      label: "R9 9900X + GTX 1080"
+      cpu: "AMD Ryzen 9 9900X"
+      cpu_cores_threads: "12c / 24T"
+      cpu_tdp_w: 120                # TDP de placa
+      cpu_power_limit_w: 162        # PPT típico AM5 (~135% do TDP)
+      cpu_base_mhz: 4400
+      cpu_boost_mhz: 5600
+      gpu: "NVIDIA GeForce GTX 1080"
+      vram_gb: 8
+      arch: pascal
+      sm: "6.1"
+      tensor_cores: false
+      hostname_known: DESKTOP-0UU092C
+      ram_gb_measured: 15.58
+    torch:
+      recommend_cuda_tag: cu118          # wheel já estável nesta máquina (2.7.1+cu118)
+      amp: true
+      amp_dtype: float16
+      tf32: false
+      matmul_precision: highest
+      cudnn_benchmark: true
+      cudnn_allow_tf32: false
+      deterministic: false               # true mata AMP na 1080
+      channels_last: false
+      compile: false
+      empty_cache_between_models: true
+    dataloader:
+      num_workers: 4                     # benchmark: 0→1794, 4→4565 img/s; RAM cap ~5
+      pin_memory: true
+      persistent_workers: true
+      prefetch_factor: 2
+      lock_ram_workers: true
+      ram_reserve_gb: 4
+    qc:
+      max_workers: 20                    # Notebooks_A2E2: JPEG draft 128 px + OMP=1
+      chunksize: 128
+      omp_num_threads: 1
+    tumor:
+      score_batch_size: 32
+      train_batch_size: 64
+    cnn:
+      batch_size_by_model:
+        resnet50: 16
+        efficientnet_b3: 16
+        densenet161: 16
+        vgg19: 16
+      accumulate_grad_by_model:
+        resnet50: 1
+        efficientnet_b3: 1
+        densenet161: 1
+        vgg19: 1
+    phikon:
+      batch_size: 16
+      accumulate_grad: 1
+    uni:
+      batch_size: 4
+      accumulate_grad: 4                 # efetivo 16; ViT-L na 1080 (8 GB)
+    mil:
+      tile_batch_size: 8
+
+  # Desktop: Intel Core i7-3820 (Sandy Bridge-E, 4c/8T, 2012) + RTX 5060 8 GB
+  # Blackwell SM 12.0, Tensor Cores 5ª gen, TF32, GDDR7. VRAM igual à 1080 (8 GB)
+  # → batch efetivo alinhado; o CPU é o gargalo (4 núcleos, sem AVX2).
+  # X79 é PCIe 2.0: a 5060 opera em Gen2 e o DataLoader pode limitar a GPU.
+  # Torch: wheel cu128 (Blackwell não roda em cu118). Driver ≥ 570.
+  i7_3820_rtx5060:
+    match:
+      cpu_contains: ["i7-3820", "3820"]
+      gpu_contains: ["5060"]
+    machine:
+      label: "i7-3820 + RTX 5060 8 GB"
+      cpu: "Intel Core i7-3820"
+      cpu_cores_threads: "4c / 8T"
+      cpu_tdp_w: 130
+      cpu_power_limit_w: 130
+      cpu_base_mhz: 3600
+      cpu_boost_mhz: 3800
+      gpu: "NVIDIA GeForce RTX 5060"
+      vram_gb: 8
+      arch: blackwell
+      sm: "12.0"
+      tensor_cores: true
+      ram_gb_measured: 48
+    torch:
+      recommend_cuda_tag: cu128          # Blackwell SM 12.0; driver ≥ 570
+      amp: true
+      amp_dtype: float16
+      tf32: true
+      matmul_precision: high
+      cudnn_benchmark: true
+      cudnn_allow_tf32: true
+      deterministic: false
+      channels_last: true
+      compile: false                     # Windows: deixar desligado
+      empty_cache_between_models: true
+    dataloader:
+      num_workers: 2                     # 4c físicos; spawn Windows não aguenta 4
+      pin_memory: true
+      persistent_workers: true
+      prefetch_factor: 4                 # 48 GB RAM: esconder latência do CPU velho
+      lock_ram_workers: true
+      ram_reserve_gb: 8
+    qc:
+      max_workers: 6                     # 8 threads; deixar folga para o OS
+      chunksize: 64
+      omp_num_threads: 1
+    tumor:
+      score_batch_size: 32
+      train_batch_size: 64
+    cnn:
+      batch_size_by_model:
+        resnet50: 16
+        efficientnet_b3: 16
+        densenet161: 16
+        vgg19: 16
+      accumulate_grad_by_model:
+        resnet50: 1
+        efficientnet_b3: 1
+        densenet161: 1
+        vgg19: 1
+    phikon:
+      batch_size: 16
+      accumulate_grad: 1
+    uni:
+      batch_size: 4
+      accumulate_grad: 4                 # efetivo 16; ViT-L em 8 GB
+    mil:
+      tile_batch_size: 8

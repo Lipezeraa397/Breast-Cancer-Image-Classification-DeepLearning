@@ -1,0 +1,247 @@
+# Protocolo do artigo — classificação PAM50 com extratores congelados e ABMIL.
+# Travado em 22 de novembro de 2026, antes de qualquer métrica deste desenho.
+# O código em lib/artigo/protocol.py recusa o arranque se um valor daqui divergir.
+# Isto não altera configs/default.yaml, que continua a ser o contrato do TCC.
+#
+# Uma execução nova grava em results/artigo/runs/<timestamp>/ e não sobrescreve.
+# A cache de embeddings é endereçada pelo hash do manifesto e dos pesos:
+# o encoder está congelado e não vê o rótulo, por isso reutilizá-la não vaza fold.
+
+protocol_id: artigo_pam50_abmil_v1
+locked_on: "2026-11-22"
+
+question: >
+  Em classificação PAM50 a partir de tiles H&E de TCGA-BRCA, um extrator
+  fundacional congelado (Phikon ou UNI v1) com agregação ABMIL supera
+  agregadores mais simples e uma CNN ajustada de ponta a ponta, sob o
+  mesmo protocolo de validação?
+
+universe:
+  name: qc_tissue
+  min_tissue_fraction: 0.80
+  tumor_filter: false
+  expected_patients: 190
+  expected_tiles: 382436
+  expected_patients_by_class:
+    BRCA.Basal: 38
+    BRCA.Her2: 12
+    BRCA.LumA: 91
+    BRCA.LumB: 30
+    BRCA.Normal: 19
+  expected_tiles_by_class:
+    BRCA.Basal: 72923
+    BRCA.Her2: 27212
+    BRCA.LumA: 185302
+    BRCA.LumB: 64085
+    BRCA.Normal: 32914
+  expected_patients_by_site:
+    A2: 100
+    E2: 90
+
+classes:
+  names: [BRCA.Basal, BRCA.Her2, BRCA.LumA, BRCA.LumB, BRCA.Normal]
+  short: [Basal, Her2, LumA, LumB, Normal]
+  unstable_below_n: 20
+
+metric:
+  primary: f1_macro_patient
+  vote_cnn: mean_tile_softmax
+  vote_bag: bag_softmax
+  majority_reference: BRCA.LumA
+  secondary: [balanced_accuracy, f1_per_class, mcc, confusion]
+
+splits:
+  outer_folds: 5
+  inner_folds: 3
+  # 43 e 44 não fecham 38 pacientes por fold com PAM50 × sítio.
+  # Ficam 42 e os dois inteiros seguintes que fecham os folds externo e interno.
+  seeds: [42, 46, 47]
+  stratify: pam50_site
+  # No coorte completo o fallback é erro. Em teste sintético pode ser ligado.
+  allow_fallback_on_full_cohort: false
+  fallback_stratify: pam50
+  group: patient_id
+
+selection:
+  criterion: inner_val_loss
+  val_loss_bag: unweighted_patient_ce
+  val_loss_cnn: unweighted_tile_ce
+  train_loss_bag: class_weighted_patient_ce
+  log_columns: [epoch, train_loss, val_loss]
+  forbid_test_metric_in_train: true
+  refit_epoch: mean_best_epoch_rounded_half_up
+  cnn_epoch: argmin_mean_inner_val_loss
+
+aggregators:
+  dtype: float32
+  l2_normalize_tiles: true
+  imbalance: class_weights
+  oversample: false
+  max_epochs: 40
+  min_epochs: 1
+  patience: 8
+  min_delta: 1.0e-4
+  accum_patients: 8
+  init_seeds_hp: 1
+  init_seeds_refit: 5
+  weight_decay_on: matrices_only
+  logreg:
+    uses_all_tiles: true
+    C: [0.01, 0.1, 1.0, 10.0, 100.0]
+    solver: lbfgs
+  mlp:
+    uses_all_tiles: true
+    hidden: [128, 256]
+    dropout: 0.25
+    lr: [0.001, 0.0003]
+    weight_decay: [0.0001]
+  abmil:
+    attention: gated
+    attn_dim: 128
+    dropout: 0.25
+    lr: [0.0001, 0.0005]
+    weight_decay: [0.0001, 0.001]
+    max_tiles_train: 512
+    resample_each_epoch: true
+    infer_tiles: all
+
+cnn:
+  arch: resnet50
+  weights: IMAGENET1K_V2
+  head: linear
+  modes: [finetune, frozen_head]
+  max_epochs: 40
+  selection: min_mean_inner_val_tile_loss
+  refit_checkpoint: final_epoch
+  effective_batch: 16
+  imbalance: patient_balanced_sampler
+  class_weighted_loss: false
+  lr:
+    finetune: 5.0e-5
+    frozen_head: 1.0e-3
+  weight_decay: 0.03
+  augment_train: [hflip, vflip, rot90, color_jitter]
+  color_jitter: {brightness: 0.15, contrast: 0.15, saturation: 0.10, hue: 0.02}
+  augment_eval: []
+
+statistics:
+  bootstrap_n: 10000
+  bootstrap_seed: 42
+  permutation_n: 1000
+  permutation_reuses_features: true
+  permutation_resplits: true
+  permutation_scores_permuted_labels: true
+  # A CNN fica de fora do comando único: 1000 retreinos de imagem não cabem nele.
+  # O procedimento é o mesmo (reparte, retreina, pontua o rótulo permutado) e
+  # só entra se esta chave for ligada antes de olhar qualquer resultado.
+  permutation_includes_cnn: false
+  holm_families: [primary_contrasts, robustness]
+
+contrasts:
+  primary:
+    - [phikon_abmil, phikon_logreg]
+    - [phikon_abmil, phikon_mlp]
+    - [uni_abmil, uni_logreg]
+    - [uni_abmil, uni_mlp]
+    - [phikon_abmil, resnet50_finetune]
+    - [uni_abmil, resnet50_finetune]
+    - [phikon_abmil, uni_abmil]
+  robustness_models: [phikon_abmil, uni_abmil, phikon_logreg, resnet50_finetune]
+  robustness_modes: [gaussian, blur, black]
+  robustness_reference: none
+
+extractors:
+  primary: [phikon, uni]
+  phikon:
+    repo: owkin/phikon
+    dim: 768
+    architecture: vit_b_16
+    token: cls
+    license_name: Owkin non-commercial license
+  uni:
+    repo: MahmoodLab/UNI
+    dim: 1024
+    architecture: vit_l_16
+    token: cls
+    timm_arch: vit_large_patch16_224
+    weights_file: pytorch_model.bin
+    license_name: CC-BY-NC-ND-4.0
+  phikon_v2:
+    enabled: false
+    role: secondary_not_in_primary
+    repo: owkin/phikon-v2
+    dim: 1024
+    reason: >
+      Comparação extra pré-registada, fora da pergunta principal.
+      O Phikon-v2 foi pré-treinado em PANCAN-XL, que inclui TCGA,
+      e a licença do cartão (Owkin, não comercial) não coincide com a
+      declaração CC-BY-NC-ND do preprint. Não entra na seleção nem no Holm.
+
+features:
+  augment: false
+  dtype: float16
+  token: cls
+  verify_official_norm: true
+  transform:
+    resize: 224
+    center_crop: 224
+    mean: [0.485, 0.456, 0.406]
+    std: [0.229, 0.224, 0.225]
+
+background:
+  modes: [none, gaussian, blur, black]
+  noise_mean: 128.0
+  noise_std: 40.0
+  blur_radius: 12.0
+  luma_threshold: 207
+  apply: test_time_only
+
+sensitivity:
+  enabled: true
+  threshold_json: results/cascata/checkpoints/threshold.json
+  p_tumor_cache: results/manifests/tumor/p_tumor_cache.csv
+  retune_threshold: false
+  expected_youden_rounded_3dp: 0.923
+  empty_bag: exclude
+  reuse_primary_hyperparams: true
+  reuse_primary_splits: true
+
+publication:
+  redistribute_weights: false
+  redistribute_features: false
+  redistribute_tiles: false
+  public_allow:
+    - config.yaml
+    - env.json
+    - qc_summary.json
+    - splits.json
+    - limitacoes.json
+    - checklist.json
+    - metricas.csv
+    - tabela_artigo.csv
+    - robustez.csv
+    - permutacao.csv
+    - sensibilidade.csv
+    - por_sitio.csv
+
+paths:
+  data_root: "D:/LipeCoisas/UTFPR - Engenharia Eletrônica/TCC/TCGA BRCA A2 E2"
+  qc_csv: results/manifests/tiles_manifest_qc.csv
+  artigo_root: results/artigo
+  hf_cache: results/hf_cache
+  torch_cache: results/torch_cache
+
+runtime:
+  allow_cpu: false
+  num_workers: 0
+  micro_batch_by_gpu:
+    "4050": 8
+    "1080": 16
+    "5060": 16
+    default: 8
+  hash_tiles: true
+  require_hashes: true
+  extract_batch:
+    phikon: 8
+    uni: 1
+    phikon_v2: 1

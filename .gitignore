@@ -1,0 +1,29 @@
+# Data, weights, and pipeline artifacts
+results/*
+!results/TABELA_OFICIAL_PACIENTE.csv
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.parquet
+*.npz
+*.npy
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+*.svs
+*.ndpi
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# Logs and OS
+*.log
+.DS_Store
+Thumbs.db
